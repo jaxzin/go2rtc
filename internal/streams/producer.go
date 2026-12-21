@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -31,9 +32,12 @@ type Producer struct {
 	receivers []*core.Receiver
 	senders   []*core.Receiver
 
-	state    state
-	mu       sync.Mutex
-	workerID int
+	state           state
+	mu              sync.Mutex
+	workerID        int
+	retired         atomic.Bool
+	failedDials     atomic.Uint64
+	reconnectFailed bool
 }
 
 const SourceTemplate = "{input}"
@@ -55,15 +59,34 @@ func (p *Producer) SetSource(s string) {
 }
 
 func (p *Producer) Dial() error {
+	return p.dialAfter(p.failedDials.Load())
+}
+
+func (p *Producer) dialAfter(generation uint64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.retired.Load() {
+		return errors.New("streams: source retired")
+	}
+	// All readers queued behind the same failed attempt get its failure.
+	// A later request can retry without replaying the queue of old requests.
+	if generation != p.failedDials.Load() || p.reconnectFailed {
+		return errors.New("streams: signaling attempt failed")
+	}
 	if p.state == stateNone {
 		conn, err := GetProducer(p.url)
 		if err != nil {
+			if p.zenith() {
+				p.failedDials.Add(1)
+			}
 			return err
 		}
 
+		if p.retired.Load() {
+			_ = conn.Stop()
+			return errors.New("streams: source retired")
+		}
 		p.conn = conn
 		p.state = stateMedias
 	}
@@ -145,7 +168,7 @@ func (p *Producer) start() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.state != stateTracks {
+	if p.retired.Load() || p.state != stateTracks {
 		return
 	}
 
@@ -177,7 +200,7 @@ func (p *Producer) reconnect(workerID, retry int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.workerID != workerID {
+	if p.retired.Load() || p.workerID != workerID {
 		log.Trace().Msgf("[streams] stop reconnect url=%s", p.url)
 		return
 	}
@@ -185,6 +208,12 @@ func (p *Producer) reconnect(workerID, retry int) {
 	log.Debug().Msgf("[streams] retry=%d to url=%s", retry, p.url)
 
 	conn, err := GetProducer(p.url)
+	if p.zenith() {
+		p.reconnectFailed = err != nil
+		if err != nil {
+			p.failedDials.Add(1)
+		}
+	}
 	if err != nil {
 		log.Debug().Msgf("[streams] producer=%s", err)
 
@@ -197,9 +226,17 @@ func (p *Producer) reconnect(workerID, retry int) {
 			timeout = time.Second * 10
 		}
 
+		if p.retired.Load() {
+			return
+		}
 		time.AfterFunc(timeout, func() {
 			p.reconnect(workerID, retry+1)
 		})
+		return
+	}
+
+	if p.retired.Load() {
+		_ = conn.Stop()
 		return
 	}
 
@@ -242,9 +279,29 @@ func (p *Producer) reconnect(workerID, retry int) {
 	go p.worker(conn, workerID)
 }
 
+func (p *Producer) stopIfUnused() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, track := range p.receivers {
+		if len(track.Senders()) > 0 {
+			return
+		}
+	}
+	for _, track := range p.senders {
+		if len(track.Senders()) > 0 {
+			return
+		}
+	}
+	p.stopLocked()
+}
+
 func (p *Producer) stop() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.stopLocked()
+}
+
+func (p *Producer) stopLocked() {
 
 	switch p.state {
 	case stateExternal:
@@ -265,6 +322,11 @@ func (p *Producer) stop() {
 	}
 
 	p.state = stateNone
+	p.reconnectFailed = false
 	p.receivers = nil
 	p.senders = nil
+}
+
+func (p *Producer) zenith() bool {
+	return strings.HasPrefix(p.url, "webrtc:") && strings.HasSuffix(p.url, "/internal/wyze/webrtc/zenith_sky_cam#format=wyze")
 }

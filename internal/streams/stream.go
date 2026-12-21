@@ -13,9 +13,20 @@ type Stream struct {
 	consumers []core.Consumer
 	mu        sync.Mutex
 	pending   atomic.Int32
+	drained   chan struct{}
+	wyze      *Producer // fixed when this registry entry is constructed
 }
 
 func NewStream(source any) *Stream {
+	s := makeStream(source)
+	if s != nil && len(s.producers) == 1 && s.producers[0].zenith() {
+		s.wyze = s.producers[0]
+		s.drained = make(chan struct{})
+	}
+	return s
+}
+
+func makeStream(source any) *Stream {
 	switch source := source.(type) {
 	case string:
 		return &Stream{
@@ -101,19 +112,8 @@ func (s *Stream) stopProducers() {
 	}
 
 	s.mu.Lock()
-producers:
 	for _, producer := range s.producers {
-		for _, track := range producer.receivers {
-			if len(track.Senders()) > 0 {
-				continue producers
-			}
-		}
-		for _, track := range producer.senders {
-			if len(track.Senders()) > 0 {
-				continue producers
-			}
-		}
-		producer.stop()
+		producer.stopIfUnused()
 	}
 	s.mu.Unlock()
 }

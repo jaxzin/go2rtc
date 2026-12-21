@@ -2,6 +2,7 @@ package streams
 
 import (
 	"net/http"
+	"sync"
 
 	"github.com/AlexxIT/go2rtc/internal/api"
 	"github.com/AlexxIT/go2rtc/internal/app"
@@ -9,6 +10,9 @@ import (
 	"github.com/AlexxIT/go2rtc/pkg/creds"
 	"github.com/AlexxIT/go2rtc/pkg/probe"
 )
+
+// Keep registry changes and their config writes in the same order.
+var registrationMu sync.Mutex
 
 func apiStreams(w http.ResponseWriter, r *http.Request) {
 	w = creds.SecretResponse(w)
@@ -18,11 +22,17 @@ func apiStreams(w http.ResponseWriter, r *http.Request) {
 
 	// without source - return all streams list
 	if src == "" && r.Method != "POST" {
-		api.ResponseJSON(w, streams)
+		api.ResponseJSON(w, streamSnapshot())
 		return
 	}
 
-	// Not sure about all this API. Should be rewrited...
+	if r.Method == http.MethodDelete || r.Method == http.MethodPut {
+		registrationMu.Lock()
+		defer registrationMu.Unlock()
+		if r.Context().Err() != nil {
+			return
+		}
+	}
 	switch r.Method {
 	case "GET":
 		stream := Get(src)
@@ -43,7 +53,7 @@ func apiStreams(w http.ResponseWriter, r *http.Request) {
 
 			stream.RemoveConsumer(cons)
 		} else {
-			api.ResponsePrettyJSON(w, streams[src])
+			api.ResponsePrettyJSON(w, stream)
 		}
 
 	case "PUT":
@@ -98,7 +108,7 @@ func apiStreams(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case "DELETE":
-		delete(streams, src)
+		deleteSource(src)
 
 		if err := app.PatchConfig([]string{"streams", src}, nil); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -113,12 +123,12 @@ func apiStreamsDOT(w http.ResponseWriter, r *http.Request) {
 	dot = append(dot, "digraph {\n"...)
 	if query.Has("src") {
 		for _, name := range query["src"] {
-			if stream := streams[name]; stream != nil {
+			if stream := Get(name); stream != nil {
 				dot = AppendDOT(dot, stream)
 			}
 		}
 	} else {
-		for _, stream := range streams {
+		for _, stream := range streamSnapshot() {
 			dot = AppendDOT(dot, stream)
 		}
 	}

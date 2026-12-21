@@ -9,8 +9,10 @@ import (
 )
 
 func TestRecursion(t *testing.T) {
-	// create stream with some source
-	stream1, err := New("from_yaml", "does_not_matter")
+	// New validates source schemes even when this test never opens a stream.
+	HandleFunc("fixture", func(string) (core.Producer, error) { return nil, nil })
+	defer delete(handlers, "fixture")
+	stream1, err := New("from_yaml", "fixture:camera")
 	require.NoError(t, err)
 	require.Len(t, streams, 1)
 
@@ -31,6 +33,8 @@ func TestTempate(t *testing.T) {
 	HandleFunc("rtsp", func(url string) (core.Producer, error) { return nil, nil }) // bypass HasProducer
 
 	// config from yaml
+	HandleFunc("ffmpeg", func(string) (core.Producer, error) { return nil, nil })
+	defer delete(handlers, "ffmpeg")
 	stream1, err := New("camera.from_hass", "ffmpeg:{input}#video=copy")
 	require.NoError(t, err)
 	// request from hass

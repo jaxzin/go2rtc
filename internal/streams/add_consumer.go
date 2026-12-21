@@ -103,6 +103,10 @@ func (s *Stream) AddConsumer(cons core.Consumer) (err error) {
 	}
 
 	s.mu.Lock()
+	if s.wyze != nil && s.wyze.retired.Load() {
+		s.mu.Unlock()
+		return errors.New("streams: source retired")
+	}
 	s.consumers = append(s.consumers, cons)
 	s.mu.Unlock()
 

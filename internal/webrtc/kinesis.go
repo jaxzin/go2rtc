@@ -1,12 +1,14 @@
 package webrtc
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -38,8 +40,15 @@ func kinesisClient(
 	rawURL string, query url.Values, format string,
 	sdpOffer func(prod *webrtc.Conn, query url.Values) (any, error),
 ) (core.Producer, error) {
+	return kinesisAttempt(context.Background(), rawURL, query, format, sdpOffer)
+}
+
+func kinesisAttempt(ctx context.Context,
+	rawURL string, query url.Values, format string,
+	sdpOffer func(prod *webrtc.Conn, query url.Values) (any, error),
+) (core.Producer, error) {
 	// 1. Connect to signalign server
-	conn, _, err := websocket.DefaultDialer.Dial(rawURL, nil)
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -56,6 +65,10 @@ func kinesisClient(
 
 	// close websocket when we ready return Producer or connection error
 	defer conn.Close()
+	// Cancel blocked socket reads and writes without attaching a lifetime
+	// to the media peer. Only the Zenith caller supplies a deadline.
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
 
 	// 3. Create Peer Connection
 	api, err := webrtc.NewAPI()
@@ -68,14 +81,22 @@ func kinesisClient(
 		return nil, err
 	}
 
-	// protect from sending ICE candidate before Offer
-	var sendOffer core.Waiter
-
-	// protect from blocking on errors
-	defer sendOffer.Done(nil)
-
-	// waiter will wait PC error or WS error or nil (connection OK)
-	var connState core.Waiter
+	// Release the candidate callback even on offer failure. No callback
+	// may share an error variable or write concurrently on the websocket.
+	offered := make(chan struct{})
+	release := sync.OnceFunc(func() { close(offered) })
+	var writes sync.Mutex
+	var finishOnce sync.Once
+	result := make(chan error, 1)
+	finish := func(e error) { finishOnce.Do(func() { result <- e }) }
+	established := false
+	defer func() {
+		if !established {
+			_ = conn.Close()
+			release()
+			_ = pc.Close()
+		}
+	}()
 
 	req := kinesisRequest{
 		ClientID: query.Get("client_id"),
@@ -89,12 +110,18 @@ func kinesisClient(
 	prod.Listen(func(msg any) {
 		switch msg := msg.(type) {
 		case *pion.ICECandidate:
-			_ = sendOffer.Wait()
+			<-offered
+			if ctx.Err() != nil {
+				return
+			}
+			writes.Lock()
+			defer writes.Unlock()
+			req := kinesisRequest{ClientID: query.Get("client_id")}
 
 			req.Action = "ICE_CANDIDATE"
 			req.Payload, _ = json.Marshal(msg.ToJSON())
-			if err = conn.WriteJSON(&req); err != nil {
-				connState.Done(err)
+			if err := conn.WriteJSON(&req); err != nil {
+				finish(err)
 				return
 			}
 
@@ -104,9 +131,9 @@ func kinesisClient(
 			switch msg {
 			case pion.PeerConnectionStateConnecting:
 			case pion.PeerConnectionStateConnected:
-				connState.Done(nil)
+				finish(nil)
 			default:
-				connState.Done(errors.New("webrtc: " + msg.String()))
+				finish(errors.New("webrtc: " + msg.String()))
 			}
 		}
 	})
@@ -144,7 +171,7 @@ func kinesisClient(
 
 	log.Trace().Msgf("[webrtc] kinesis send: %s", req)
 
-	sendOffer.Done(nil)
+	release()
 
 	go func() {
 		var err error
@@ -153,10 +180,7 @@ func kinesisClient(
 		for {
 			var res kinesisResponse
 			if err = conn.ReadJSON(&res); err != nil {
-				// some buggy messages from Amazon servers
-				if errors.Is(err, io.ErrUnexpectedEOF) {
-					continue
-				}
+				// Gorilla reads are terminal after a socket error.
 				break
 			}
 
@@ -167,34 +191,46 @@ func kinesisClient(
 				// 6. Get answer
 				var sd pion.SessionDescription
 				if err = json.Unmarshal(res.Payload, &sd); err != nil {
-					break
+					finish(err)
+					return
 				}
 
 				if err = prod.SetAnswer(sd.SDP); err != nil {
-					break
+					finish(err)
+					return
 				}
 
 			case "ICE_CANDIDATE":
 				// 7. Continue to receiving candidates
 				var ci pion.ICECandidateInit
 				if err = json.Unmarshal(res.Payload, &ci); err != nil {
-					break
+					finish(err)
+					return
 				}
 
 				if err = prod.AddCandidate(ci.Candidate); err != nil {
-					break
+					// Another ICE candidate may still work.
+					continue
 				}
 			}
 		}
 
-		connState.Done(err)
+		finish(err)
 	}()
 
-	if err = connState.Wait(); err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case err = <-result:
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			return nil, err
+		}
+		established = true
+		return prod, nil
 	}
-
-	return prod, nil
 }
 
 type wyzeKVS struct {
@@ -205,13 +241,34 @@ type wyzeKVS struct {
 	URL      string          `json:"signalingUrl"`
 }
 
+const zenithSignalingBudget = 15 * time.Second
+
 func wyzeClient(rawURL string) (core.Producer, error) {
+	ctx := context.Background()
+	if u, err := url.Parse(rawURL); err == nil && u.Path == "/internal/wyze/webrtc/zenith_sky_cam" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, zenithSignalingBudget)
+		defer cancel()
+	}
+	prod, err := wyzeAttempt(ctx, rawURL)
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return prod, err
+}
+
+func wyzeAttempt(ctx context.Context, rawURL string) (core.Producer, error) {
 	client := http.Client{Timeout: 5 * time.Second}
-	res, err := client.Get(rawURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 
+	defer res.Body.Close()
 	b, err := io.ReadAll(res.Body)
 	if err != nil {
 		return nil, err
@@ -231,5 +288,5 @@ func wyzeClient(rawURL string) (core.Producer, error) {
 		"ice_servers": []string{string(kvs.Servers)},
 	}
 
-	return kinesisClient(kvs.URL, query, "webrtc/wyze", nil)
+	return kinesisAttempt(ctx, kvs.URL, query, "webrtc/wyze", nil)
 }
