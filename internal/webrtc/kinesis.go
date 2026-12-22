@@ -47,6 +47,14 @@ func kinesisAttempt(ctx context.Context,
 	rawURL string, query url.Values, format string,
 	sdpOffer func(prod *webrtc.Conn, query url.Values) (any, error),
 ) (core.Producer, error) {
+	return kinesisWithAPI(ctx, rawURL, query, format, sdpOffer, webrtc.NewAPI)
+}
+
+func kinesisWithAPI(ctx context.Context,
+	rawURL string, query url.Values, format string,
+	sdpOffer func(prod *webrtc.Conn, query url.Values) (any, error),
+	newAPI func() (*pion.API, error),
+) (core.Producer, error) {
 	// 1. Connect to signalign server
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, rawURL, nil)
 	if err != nil {
@@ -71,7 +79,7 @@ func kinesisAttempt(ctx context.Context,
 	defer stopClose()
 
 	// 3. Create Peer Connection
-	api, err := webrtc.NewAPI()
+	api, err := newAPI()
 	if err != nil {
 		return nil, err
 	}
@@ -174,38 +182,31 @@ func kinesisAttempt(ctx context.Context,
 	release()
 
 	go func() {
-		var err error
-
-		// will be closed when conn will be closed
 		for {
-			var res kinesisResponse
-			if err = conn.ReadJSON(&res); err != nil {
-				// Gorilla reads are terminal after a socket error.
-				break
+			res, err := readKinesisResponse(ctx, conn.NextReader)
+			if err != nil {
+				finish(err)
+				return
 			}
-
 			log.Trace().Msgf("[webrtc] kinesis recv: %s", res)
-
+			// A later answer or candidate can replace a malformed payload.
 			switch res.Type {
 			case "SDP_ANSWER":
 				// 6. Get answer
 				var sd pion.SessionDescription
-				if err = json.Unmarshal(res.Payload, &sd); err != nil {
-					finish(err)
-					return
+				if err = json.Unmarshal(res.Payload, &sd); err != nil || sd.SDP == "" {
+					continue
 				}
 
 				if err = prod.SetAnswer(sd.SDP); err != nil {
-					finish(err)
-					return
+					continue
 				}
 
 			case "ICE_CANDIDATE":
 				// 7. Continue to receiving candidates
 				var ci pion.ICECandidateInit
 				if err = json.Unmarshal(res.Payload, &ci); err != nil {
-					finish(err)
-					return
+					continue
 				}
 
 				if err = prod.AddCandidate(ci.Candidate); err != nil {
@@ -214,8 +215,6 @@ func kinesisAttempt(ctx context.Context,
 				}
 			}
 		}
-
-		finish(err)
 	}()
 
 	select {
@@ -230,6 +229,31 @@ func kinesisAttempt(ctx context.Context,
 		}
 		established = true
 		return prod, nil
+	}
+}
+
+// NextReader reports transport failures, including sticky read errors from
+// an interrupted message. Decode errors alone do not establish socket loss.
+func readKinesisResponse(ctx context.Context, next func() (int, io.Reader, error)) (kinesisResponse, error) {
+	_, bounded := ctx.Deadline()
+	for {
+		if err := ctx.Err(); err != nil {
+			return kinesisResponse{}, err
+		}
+		_, r, err := next()
+		if err != nil {
+			return kinesisResponse{}, err
+		}
+		var res kinesisResponse
+		if err := json.NewDecoder(r).Decode(&res); err != nil {
+			// Empty and truncated messages occur on live Kinesis connections.
+			// Only Zenith has a deadline to bound retries on other malformed JSON.
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || bounded {
+				continue
+			}
+			return kinesisResponse{}, err
+		}
+		return res, nil
 	}
 }
 
