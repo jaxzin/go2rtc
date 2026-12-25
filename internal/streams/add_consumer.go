@@ -141,6 +141,10 @@ func (s *Stream) addConsumer(cons core.Consumer, consMedias []*core.Media, isNew
 
 	if isNew {
 		s.mu.Lock()
+		if s.wyze != nil && s.wyze.retired.Load() {
+			s.mu.Unlock()
+			return errors.New("streams: source retired")
+		}
 		s.consumers = append(s.consumers, cons)
 		s.mu.Unlock()
 	}

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -35,9 +36,11 @@ type Producer struct {
 	receivers []*core.Receiver
 	senders   []*core.Receiver
 
-	state    state
-	mu       sync.Mutex
-	workerID int
+	state       state
+	mu          sync.Mutex
+	workerID    int
+	retired     atomic.Bool
+	failedDials atomic.Uint64
 
 	// infoMu protects url and conn for readers that must not wait for
 	// Dial or reconnect. Connection writes also hold mu.
@@ -100,18 +103,34 @@ func (p *Producer) SetSource(s string) {
 	}
 }
 
-func (p *Producer) Dial() error {
+func (p *Producer) zenith() bool {
+	base, params, ok := strings.Cut(p.source(), "#")
+	return ok && strings.HasPrefix(base, "webrtc:") && strings.HasSuffix(base, "/internal/wyze/webrtc/zenith_sky_cam") && (params == "format=wyze" || strings.HasPrefix(params, "format=wyze#"))
+}
+
+func (p *Producer) Dial() error { return p.dialAfter(p.failedDials.Load()) }
+func (p *Producer) dialAfter(generation uint64) error {
+	if p.retired.Load() {
+		return errors.New("streams: source retired")
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	// Let new consumers try other producers instead of waiting for reconnect.
-	if p.state == stateReconnect {
+	if p.retired.Load() || generation != p.failedDials.Load() || p.state == stateReconnect {
 		return errReconnecting
 	}
 
 	if p.state == stateNone {
 		conn, err := GetProducer(p.source())
+		if err == nil && p.retired.Load() {
+			_ = conn.Stop()
+			return errors.New("streams: source retired")
+		}
 		if err != nil {
+			if p.zenith() {
+				p.failedDials.Add(1)
+			}
 			return err
 		}
 
@@ -169,7 +188,7 @@ func (p *Producer) AddTrack(media *core.Media, codec *core.Codec, track *core.Re
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.state == stateReconnect {
+	if p.retired.Load() || p.state == stateReconnect {
 		return errReconnecting
 	}
 
@@ -226,7 +245,7 @@ func (p *Producer) start() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.state != stateTracks {
+	if p.retired.Load() || p.state != stateTracks {
 		return
 	}
 
@@ -244,7 +263,7 @@ func (p *Producer) worker(conn core.Producer, workerID int) {
 	err := conn.Start()
 
 	p.mu.Lock()
-	if p.workerID != workerID {
+	if p.retired.Load() || p.workerID != workerID {
 		p.mu.Unlock()
 		return
 	}
@@ -268,7 +287,7 @@ func (p *Producer) reconnect(workerID, retry int) {
 	p.mu.Lock()
 
 	source := p.source()
-	if p.workerID != workerID {
+	if p.retired.Load() || p.workerID != workerID {
 		p.mu.Unlock()
 		log.Trace().Msgf("[streams] stop reconnect url=%s", source)
 		return
@@ -284,7 +303,7 @@ func (p *Producer) reconnect(workerID, retry int) {
 
 	// The last consumer may have left while the producer lock was released.
 	p.mu.Lock()
-	if p.workerID != workerID {
+	if p.retired.Load() || p.workerID != workerID {
 		p.mu.Unlock()
 		if conn != nil {
 			_ = conn.Stop()
@@ -398,6 +417,10 @@ func (p *Producer) stopUnusedLocked() {
 		}
 	}
 
+	p.stopLocked()
+}
+
+func (p *Producer) stopLocked() {
 	switch p.state {
 	case stateExternal:
 		log.Trace().Msgf("[streams] skip stop external producer")

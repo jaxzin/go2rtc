@@ -65,7 +65,9 @@ func New(name string, sources ...string) (*Stream, error) {
 	stream := NewStream(sources)
 
 	streamsMu.Lock()
+	old := streams[name]
 	streams[name] = stream
+	retireUnreferenced(old)
 	streamsMu.Unlock()
 
 	return stream, nil
@@ -170,7 +172,9 @@ func Get(name string) *Stream {
 func Delete(name string) {
 	streamsMu.Lock()
 	defer streamsMu.Unlock()
+	old := streams[name]
 	delete(streams, name)
+	retireUnreferenced(old)
 }
 
 func GetAllNames() []string {

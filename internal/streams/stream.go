@@ -10,6 +10,8 @@ import (
 )
 
 type Stream struct {
+	wyze      *Producer
+	drained   chan struct{}
 	producers []*Producer
 	consumers []core.Consumer
 	mu        sync.Mutex
@@ -17,6 +19,14 @@ type Stream struct {
 }
 
 func NewStream(source any) *Stream {
+	s := makeStream(source)
+	if len(s.producers) == 1 && s.producers[0].zenith() {
+		s.wyze = s.producers[0]
+		s.drained = make(chan struct{})
+	}
+	return s
+}
+func makeStream(source any) *Stream {
 	switch source := source.(type) {
 	case string:
 		return &Stream{
@@ -40,7 +50,7 @@ func NewStream(source any) *Stream {
 		}
 		return s
 	case map[string]any:
-		return NewStream(source["url"])
+		return makeStream(source["url"])
 	case nil:
 		return new(Stream)
 	default:
@@ -79,8 +89,8 @@ func (s *Stream) Producers() []core.Producer {
 	defer s.mu.Unlock()
 	out := make([]core.Producer, 0, len(s.producers))
 	for _, p := range s.producers {
-		if p.conn != nil {
-			out = append(out, p.conn)
+		if conn := p.connection(); conn != nil {
+			out = append(out, conn)
 		}
 	}
 	return out
