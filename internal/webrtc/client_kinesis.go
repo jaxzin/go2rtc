@@ -1,17 +1,19 @@
 package webrtc
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/webrtc"
-	"github.com/AlexxIT/go2rtc/pkg/xnet/websocket"
+	"github.com/gorilla/websocket"
 	pion "github.com/pion/webrtc/v4"
 )
 
@@ -38,13 +40,26 @@ func kinesisClient(
 	rawURL string, query url.Values, format string,
 	sdpOffer func(prod *webrtc.Conn, query url.Values) (any, error),
 ) (core.Producer, error) {
+	return kinesisAttempt(context.Background(), rawURL, query, format, sdpOffer)
+}
+
+func kinesisAttempt(ctx context.Context,
+	rawURL string, query url.Values, format string,
+	sdpOffer func(prod *webrtc.Conn, query url.Values) (any, error),
+) (core.Producer, error) {
+	return kinesisWithAPI(ctx, rawURL, query, format, sdpOffer, webrtc.NewAPI)
+}
+
+func kinesisWithAPI(ctx context.Context,
+	rawURL string, query url.Values, format string,
+	sdpOffer func(prod *webrtc.Conn, query url.Values) (any, error),
+	newAPI func() (*pion.API, error),
+) (core.Producer, error) {
 	// 1. Connect to signalign server
-	conn, err := websocket.Dial(rawURL)
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
-
-	conn.MaxMessageBytes = 1 << 20
 
 	// 2. Load ICEServers from query param (base64 json)
 	conf := pion.Configuration{}
@@ -57,10 +72,15 @@ func kinesisClient(
 	}
 
 	// close websocket when we ready return Producer or connection error
+	conn.SetReadLimit(1 << 20)
 	defer conn.Close()
+	// Cancel blocked socket reads and writes without attaching a lifetime
+	// to the media peer. Only the Zenith caller supplies a deadline.
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
 
 	// 3. Create Peer Connection
-	api, err := webrtc.NewAPI()
+	api, err := newAPI()
 	if err != nil {
 		return nil, err
 	}
@@ -70,8 +90,19 @@ func kinesisClient(
 		return nil, err
 	}
 
+	// Release the candidate callback even on offer failure. No callback
+	// may share an error variable or write concurrently on the websocket.
+	offered := make(chan struct{})
+	release := sync.OnceFunc(func() { close(offered) })
+	var writes sync.Mutex
+	var finishOnce sync.Once
+	result := make(chan error, 1)
+	finish := func(e error) { finishOnce.Do(func() { result <- e }) }
+	established := false
 	defer func() {
-		if err != nil {
+		if !established {
+			_ = conn.Close()
+			release()
 			_ = pc.Close()
 		}
 	}()
@@ -108,15 +139,6 @@ func kinesisClient(
 		}
 	}
 
-	// protect from sending ICE candidate before Offer
-	var sendOffer core.Waiter
-
-	// protect from blocking on errors
-	defer sendOffer.Done(nil)
-
-	// waiter will wait PC error or WS error or nil (connection OK)
-	var connState core.Waiter
-
 	req := kinesisRequest{
 		ClientID: query.Get("client_id"),
 	}
@@ -129,12 +151,18 @@ func kinesisClient(
 	prod.Listen(func(msg any) {
 		switch msg := msg.(type) {
 		case *pion.ICECandidate:
-			_ = sendOffer.Wait()
+			<-offered
+			if ctx.Err() != nil {
+				return
+			}
+			writes.Lock()
+			defer writes.Unlock()
+			req := kinesisRequest{ClientID: query.Get("client_id")}
 
 			req.Action = "ICE_CANDIDATE"
 			req.Payload, _ = json.Marshal(msg.ToJSON())
-			if err = conn.WriteJSON(&req); err != nil {
-				connState.Done(err)
+			if err := conn.WriteJSON(&req); err != nil {
+				finish(err)
 				return
 			}
 
@@ -144,9 +172,9 @@ func kinesisClient(
 			switch msg {
 			case pion.PeerConnectionStateConnecting:
 			case pion.PeerConnectionStateConnected:
-				connState.Done(nil)
+				finish(nil)
 			default:
-				connState.Done(errors.New("webrtc: " + msg.String()))
+				finish(errors.New("webrtc: " + msg.String()))
 			}
 		}
 	})
@@ -184,63 +212,82 @@ func kinesisClient(
 
 	log.Trace().Msgf("[webrtc] kinesis send: %s", req)
 
-	sendOffer.Done(nil)
+	release()
 
 	go func() {
-		var err error
-
-		// will be closed when conn will be closed
 		for {
-			var data []byte
-			if _, data, err = conn.ReadMessage(); err != nil {
-				break
+			res, err := readKinesisResponse(ctx, conn.NextReader)
+			if err != nil {
+				finish(err)
+				return
 			}
-
-			// Amazon KVS signaling sends empty text frames.
-			if len(data) == 0 {
-				continue
-			}
-
-			var res kinesisResponse
-			if err = json.Unmarshal(data, &res); err != nil {
-				break
-			}
-
 			log.Trace().Msgf("[webrtc] kinesis recv: %s", res)
-
+			// A later answer or candidate can replace a malformed payload.
 			switch res.Type {
 			case "SDP_ANSWER":
 				// 6. Get answer
 				var sd pion.SessionDescription
-				if err = json.Unmarshal(res.Payload, &sd); err != nil {
-					break
+				if err = json.Unmarshal(res.Payload, &sd); err != nil || sd.SDP == "" {
+					continue
 				}
 
 				if err = prod.SetAnswer(sd.SDP); err != nil {
-					break
+					continue
 				}
 
 			case "ICE_CANDIDATE":
 				// 7. Continue to receiving candidates
 				var ci pion.ICECandidateInit
 				if err = json.Unmarshal(res.Payload, &ci); err != nil {
-					break
+					continue
 				}
 
 				if err = prod.AddCandidate(ci.Candidate); err != nil {
-					break
+					// Another ICE candidate may still work.
+					continue
 				}
 			}
 		}
-
-		connState.Done(err)
 	}()
 
-	if err = connState.Wait(); err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case err = <-result:
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			return nil, err
+		}
+		established = true
+		return prod, nil
 	}
+}
 
-	return prod, nil
+// NextReader reports transport failures, including sticky read errors from
+// an interrupted message. Decode errors alone do not establish socket loss.
+func readKinesisResponse(ctx context.Context, next func() (int, io.Reader, error)) (kinesisResponse, error) {
+	_, bounded := ctx.Deadline()
+	for {
+		if err := ctx.Err(); err != nil {
+			return kinesisResponse{}, err
+		}
+		_, r, err := next()
+		if err != nil {
+			return kinesisResponse{}, err
+		}
+		var res kinesisResponse
+		if err := json.NewDecoder(r).Decode(&res); err != nil {
+			// Empty and truncated messages occur on live Kinesis connections.
+			// Only Zenith has a deadline to bound retries on other malformed JSON.
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || bounded {
+				continue
+			}
+			return kinesisResponse{}, err
+		}
+		return res, nil
+	}
 }
 
 type wyzeKVS struct {
@@ -251,13 +298,34 @@ type wyzeKVS struct {
 	URL      string          `json:"signalingUrl"`
 }
 
-func wyzeClient(rawURL string, query url.Values) (core.Producer, error) {
+const zenithSignalingBudget = 15 * time.Second
+
+func wyzeClient(rawURL string, params url.Values) (core.Producer, error) {
+	ctx := context.Background()
+	if u, err := url.Parse(rawURL); err == nil && u.Path == "/internal/wyze/webrtc/zenith_sky_cam" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, zenithSignalingBudget)
+		defer cancel()
+	}
+	prod, err := wyzeAttempt(ctx, rawURL, params)
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return prod, err
+}
+
+func wyzeAttempt(ctx context.Context, rawURL string, params url.Values) (core.Producer, error) {
 	client := http.Client{Timeout: 5 * time.Second}
-	res, err := client.Get(rawURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 
+	defer res.Body.Close()
 	b, err := io.ReadAll(res.Body)
 	if err != nil {
 		return nil, err
@@ -272,16 +340,13 @@ func wyzeClient(rawURL string, query url.Values) (core.Producer, error) {
 		return nil, errors.New("wyse: wrong result: " + kvs.Result)
 	}
 
-	params := url.Values{
+	query := url.Values{
 		"client_id":   []string{kvs.ClientId},
 		"ice_servers": []string{string(kvs.Servers)},
 	}
 
-	// forward stream-URL fragment params (e.g. #profile=2k) to the
-	// kinesis client for the data-channel quality switch
-	if profile := query.Get("profile"); profile != "" {
-		params.Set("profile", profile)
+	if profile := params.Get("profile"); profile != "" {
+		query.Set("profile", profile)
 	}
-
-	return kinesisClient(kvs.URL, params, "webrtc/wyze", nil)
+	return kinesisAttempt(ctx, kvs.URL, query, "webrtc/wyze", nil)
 }
